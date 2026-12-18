@@ -15,19 +15,33 @@ constexpr uint32_t MID_MS        = 80;   // menos de esto = paso de 2
 constexpr uint32_t DEBOUNCE_MS   = 30;   // anti-rebote del botón
 constexpr uint32_t LONG_PRESS_MS = 600;  // más que esto = click largo
 
-constexpr int MAX_DICE = 10;             // máximo de dados por tirada
+constexpr int MAX_DICE     = 10;         // máximo de dados por tirada
+constexpr int NUM_PLAYERS  = 6;          // fuentes de daño de comandante: P1..P6
+constexpr int CMDR_LIMIT   = 21;         // 21 de un mismo comandante = eliminado
+constexpr int POISON_LIMIT = 10;         // 10 de veneno = eliminado
 
 // ---------- Tipos ----------
-enum Mode { MODE_VIDA, MODE_MANA, MODE_DADOS, MODE_CANTIDAD, MODE_COUNT };
+enum Mode { MODE_VIDA, MODE_MANA, MODE_CMDR, MODE_CONTADORES, MODE_DADOS, MODE_CANTIDAD, MODE_COUNT };
 enum ButtonEvent { BTN_NONE, BTN_SHORT, BTN_LONG };
+enum CounterType { CNT_POISON, CNT_ENERGY, CNT_EXPERIENCE, CNT_RAD, CNT_TAX, CNT_STORM, CNT_SPEED, CNT_COUNT };
 
-const char* MODE_NAMES[] = { "VIDA", "MANA", "DADOS", "CANTIDAD" };
+const char* MODE_NAMES[]    = { "VIDA", "MANA", "CMDR", "CONTADORES", "DADOS", "CANTIDAD" };
+const char* COUNTER_NAMES[] = { "POISON", "ENERGY", "EXPERIENCE", "RAD", "CMDR TAX", "STORM", "SPEED" };
+const int   COUNTER_MAX[]   = { 99, 99, 99, 99, 99, 99, 4 };   // tope de cada contador
 
 // ---------- Estado ----------
 ESP32Encoder encoder;
 
-int values[MODE_COUNT] = { 40, 0, 0, 0 };   // vida, mana (los otros dos no se usan)
+int values[MODE_COUNT] = { 40, 0 };      // [0] = vida, [1] = mana (los demás no se usan)
 Mode mode = MODE_VIDA;
+
+bool monarch = false;                    // ¿eres el monarca?
+
+int cmdr_damage[NUM_PLAYERS] = { 0 };    // daño recibido de P1..P6
+int cmdr_selected = 0;                   // fuente elegida (0 = P1)
+
+int counters[CNT_COUNT] = { 0 };         // valor de cada contador
+int counter_selected = 0;                // contador elegido
 
 const int DICE[] = { 4, 6, 8, 10, 12, 20, 100 };
 constexpr int DICE_COUNT = sizeof(DICE) / sizeof(DICE[0]);
@@ -75,13 +89,44 @@ ButtonEvent read_button() {
 void print_status() {
     Serial.print(MODE_NAMES[mode]);
     Serial.print(": ");
-    if (is_dice_mode()) {
-        Serial.print(dice_count);                     // por ejemplo "3D6"
-        Serial.print("D");
-        Serial.println(DICE[dice_index]);
-    } else {
-        Serial.println(values[mode]);
+
+    switch (mode) {
+        case MODE_DADOS:
+        case MODE_CANTIDAD:
+            Serial.print(dice_count);                 // por ejemplo "3D6"
+            Serial.print("D");
+            Serial.print(DICE[dice_index]);
+            break;
+
+        case MODE_CMDR:
+            for (int i = 0; i < NUM_PLAYERS; i++) {   // muestra las 6 fuentes, la elegida entre [ ]
+                Serial.print(i == cmdr_selected ? "[" : " ");
+                Serial.print("P");
+                Serial.print(i + 1);
+                Serial.print("=");
+                Serial.print(cmdr_damage[i]);
+                Serial.print(i == cmdr_selected ? "]" : " ");
+            }
+            break;
+
+        case MODE_CONTADORES:
+            Serial.print(COUNTER_NAMES[counter_selected]);
+            Serial.print(" = ");
+            Serial.print(counters[counter_selected]);
+            if (counter_selected == CNT_TAX) {        // el impuesto es +2 de mana por cada lanzamiento
+                Serial.print("  (+");
+                Serial.print(counters[CNT_TAX] * 2);
+                Serial.print(" mana)");
+            }
+            break;
+
+        default:                                      // VIDA y MANA
+            Serial.print(values[mode]);
+            break;
     }
+
+    if (monarch) Serial.print("  [MONARCA]");
+    Serial.println();
 }
 
 void roll_dice() {
@@ -119,14 +164,35 @@ void setup() {
 }
 
 void loop() {
-    // Botón: click largo cambia de modo, click corto lanza dados (en modos de dados)
+    // Botón
     ButtonEvent ev = read_button();
     if (ev == BTN_LONG) {
+        // Click largo: cambia de modo
         mode = (Mode)((mode + 1) % MODE_COUNT);
         Serial.print("Cambio a modo ");
         print_status();
-    } else if (ev == BTN_SHORT && is_dice_mode()) {
-        roll_dice();
+    } else if (ev == BTN_SHORT) {
+        // Click corto: depende del modo
+        switch (mode) {
+            case MODE_VIDA:
+                monarch = !monarch;
+                Serial.println(monarch ? "Ahora eres el MONARCA" : "Ya no eres el monarca");
+                break;
+            case MODE_CMDR:
+                cmdr_selected = (cmdr_selected + 1) % NUM_PLAYERS;
+                print_status();
+                break;
+            case MODE_CONTADORES:
+                counter_selected = (counter_selected + 1) % CNT_COUNT;
+                print_status();
+                break;
+            case MODE_DADOS:
+            case MODE_CANTIDAD:
+                roll_dice();
+                break;
+            default:
+                break;
+        }
     }
 
     // Perilla
@@ -141,10 +207,30 @@ void loop() {
             // Elegir tipo de dado, en ciclo
             dice_index = ((dice_index + detents * DIRECTION) % DICE_COUNT + DICE_COUNT) % DICE_COUNT;
             print_status();
+
         } else if (mode == MODE_CANTIDAD) {
             // Elegir cuántos dados, con topes de 1 a MAX_DICE
             dice_count = constrain(dice_count + detents * DIRECTION, 1, MAX_DICE);
             print_status();
+
+        } else if (mode == MODE_CMDR) {
+            // Daño de la fuente elegida, de 0 a 21
+            cmdr_damage[cmdr_selected] = constrain(cmdr_damage[cmdr_selected] + detents * DIRECTION, 0, CMDR_LIMIT);
+            print_status();
+            if (cmdr_damage[cmdr_selected] >= CMDR_LIMIT) {
+                Serial.print("*** P");
+                Serial.print(cmdr_selected + 1);
+                Serial.println(" te hizo 21 de dano de comandante: ELIMINADO ***");
+            }
+
+        } else if (mode == MODE_CONTADORES) {
+            // Valor del contador elegido, de 0 a su tope
+            counters[counter_selected] = constrain(counters[counter_selected] + detents * DIRECTION, 0, COUNTER_MAX[counter_selected]);
+            print_status();
+            if (counter_selected == CNT_POISON && counters[CNT_POISON] >= POISON_LIMIT) {
+                Serial.println("*** 10 contadores de veneno: ELIMINADO ***");
+            }
+
         } else {
             // Vida y mana, con aceleración
             uint32_t now = millis();
