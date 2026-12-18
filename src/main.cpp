@@ -15,27 +15,34 @@ constexpr uint32_t MID_MS        = 80;   // menos de esto = paso de 2
 constexpr uint32_t DEBOUNCE_MS   = 30;   // anti-rebote del botón
 constexpr uint32_t LONG_PRESS_MS = 600;  // más que esto = click largo
 
+constexpr int MAX_DICE = 10;             // máximo de dados por tirada
+
 // ---------- Tipos ----------
-enum Mode { MODE_VIDA, MODE_MANA, MODE_DADOS, MODE_COUNT };
+enum Mode { MODE_VIDA, MODE_MANA, MODE_DADOS, MODE_CANTIDAD, MODE_COUNT };
 enum ButtonEvent { BTN_NONE, BTN_SHORT, BTN_LONG };
 
-const char* MODE_NAMES[] = { "VIDA", "MANA", "DADOS" };
+const char* MODE_NAMES[] = { "VIDA", "MANA", "DADOS", "CANTIDAD" };
 
 // ---------- Estado ----------
 ESP32Encoder encoder;
 
-int values[MODE_COUNT] = { 40, 0, 0 };   // vida, mana (el tercero no se usa)
+int values[MODE_COUNT] = { 40, 0, 0, 0 };   // vida, mana (los otros dos no se usan)
 Mode mode = MODE_VIDA;
 
 const int DICE[] = { 4, 6, 8, 10, 12, 20, 100 };
 constexpr int DICE_COUNT = sizeof(DICE) / sizeof(DICE[0]);
 int dice_index = 5;                      // empieza en D20
+int dice_count = 1;                      // cuántos dados se tiran
 
 int64_t last_count = 0;
 uint32_t last_detent_ms = 0;
 int last_dir = 0;
 
 // ---------- Funciones ----------
+bool is_dice_mode() {
+    return mode == MODE_DADOS || mode == MODE_CANTIDAD;
+}
+
 int step_for(uint32_t dt) {
     if (dt < FAST_MS) return 5;
     if (dt < MID_MS)  return 2;
@@ -68,7 +75,8 @@ ButtonEvent read_button() {
 void print_status() {
     Serial.print(MODE_NAMES[mode]);
     Serial.print(": ");
-    if (mode == MODE_DADOS) {
+    if (is_dice_mode()) {
+        Serial.print(dice_count);                     // por ejemplo "3D6"
         Serial.print("D");
         Serial.println(DICE[dice_index]);
     } else {
@@ -78,11 +86,26 @@ void print_status() {
 
 void roll_dice() {
     int sides = DICE[dice_index];
-    int result = esp_random() % sides + 1;            // número entre 1 y sides
-    Serial.print("Tiraste D");
+    int total = 0;
+
+    Serial.print("Tiraste ");
+    Serial.print(dice_count);
+    Serial.print("D");
     Serial.print(sides);
     Serial.print(": ");
-    Serial.println(result);
+
+    for (int i = 0; i < dice_count; i++) {
+        int result = esp_random() % sides + 1;        // número entre 1 y sides
+        total += result;
+        Serial.print(result);
+        if (i < dice_count - 1) Serial.print(", ");
+    }
+
+    if (dice_count > 1) {
+        Serial.print("  = ");
+        Serial.print(total);
+    }
+    Serial.println();
 }
 
 // ---------- Programa ----------
@@ -96,13 +119,13 @@ void setup() {
 }
 
 void loop() {
-    // Botón: click largo cambia de modo, click corto lanza dado (solo en DADOS)
+    // Botón: click largo cambia de modo, click corto lanza dados (en modos de dados)
     ButtonEvent ev = read_button();
     if (ev == BTN_LONG) {
         mode = (Mode)((mode + 1) % MODE_COUNT);
         Serial.print("Cambio a modo ");
         print_status();
-    } else if (ev == BTN_SHORT && mode == MODE_DADOS) {
+    } else if (ev == BTN_SHORT && is_dice_mode()) {
         roll_dice();
     }
 
@@ -115,8 +138,12 @@ void loop() {
         last_count += detents * COUNTS_PER_DETENT;
 
         if (mode == MODE_DADOS) {
-            // Elegir dado, en ciclo y sin aceleración
+            // Elegir tipo de dado, en ciclo
             dice_index = ((dice_index + detents * DIRECTION) % DICE_COUNT + DICE_COUNT) % DICE_COUNT;
+            print_status();
+        } else if (mode == MODE_CANTIDAD) {
+            // Elegir cuántos dados, con topes de 1 a MAX_DICE
+            dice_count = constrain(dice_count + detents * DIRECTION, 1, MAX_DICE);
             print_status();
         } else {
             // Vida y mana, con aceleración
